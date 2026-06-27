@@ -1,10 +1,10 @@
 import json
 import random
 import time
+import os
 from datetime import datetime
 from threading import Thread, Lock
-from flask import Flask, request, jsonify
-from flask import render_template
+from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS
 from sqlalchemy import create_engine, Column, String
 from sqlalchemy.orm import declarative_base, sessionmaker, scoped_session
@@ -12,7 +12,6 @@ from sqlalchemy.pool import StaticPool
 
 app = Flask(__name__)
 CORS(app)
-
 SECRET = "VerbrannteErde2026SecretKey"
 PORT = 5443
 TURN_TIME = 180
@@ -43,7 +42,6 @@ session_factory = sessionmaker(bind=engine)
 DBSession = scoped_session(session_factory)
 
 def load_players():
-    """Загружает всех игроков из БД в словарь players"""
     global players
     session = DBSession()
     try:
@@ -59,14 +57,35 @@ def load_players():
 
 def load_map_data():
     map_data = {}
-    for year in [1938, 1941]:
-        with open(f"provinces{year}.json", "r", encoding="utf-8") as f:
-            provinces = json.load(f)
-        with open(f"countries{year}.json", "r", encoding="utf-8") as f:
-            countries = json.load(f)
-        neighbors = {}
+    scenarios_dir = "data/scenarios"
+    if not os.path.exists(scenarios_dir):
+        return map_data
+    for folder in os.listdir(scenarios_dir):
+        folder_path = os.path.join(scenarios_dir, folder)
+        if not os.path.isdir(folder_path):
+            continue
+        prov_path = os.path.join(folder_path, "provinces.json")
+        count_path = os.path.join(folder_path, "countries.json")
+        if not os.path.exists(prov_path) or not os.path.exists(count_path):
+            continue
         try:
-            with open("neighbors.py", "r", encoding="utf-8") as f:
+            year = int(folder)
+        except:
+            continue
+        with open(prov_path, "r", encoding="utf-8") as f:
+            provinces = json.load(f)
+        with open(count_path, "r", encoding="utf-8") as f:
+            countries = json.load(f)
+        config_path = os.path.join(folder_path, "config.json")
+        map_name = "europe"
+        if os.path.exists(config_path):
+            with open(config_path, "r") as f:
+                config = json.load(f)
+                map_name = config.get("map", "europe")
+        neighbors = {}
+        neighbors_path = f"data/maps/{map_name}/neighbors.py"
+        try:
+            with open(neighbors_path, "r", encoding="utf-8") as f:
                 exec(f.read(), globals())
                 neighbors = globals().get('province_neighbors', {})
         except:
@@ -133,8 +152,7 @@ def handle_move_army(game, pid, from_pos, to_pos):
         if from_pos in state['armies']: del state['armies'][from_pos]
         if state['province_owners'].get(to_pos) != player_country:
             state['province_owners'][to_pos] = player_country
-            return {'success': True, 'conquered': True}
-        return {'success': True, 'conquered': False}
+        return {'success': True, 'conquered': True}
     if from_count > to_count:
         losses = max(0, int(to_count * 0.7))
         survivors = max(1, from_count - losses)
@@ -165,20 +183,14 @@ def process_end_turn(game):
     state = game['map_state']
     map_info = MAP_DATA.get(game['year'], {})
     provinces_data = map_info.get('provinces', {})
-
     resource_map = {'Пшеница': 'wheat', 'Металл': 'metal', 'Дерево': 'wood', 'Уголь': 'coal', 'Нефть': 'oil'}
     production_rates = {1: 0.33, 2: 0.5, 3: 1.0, 4: 2.0}
-
     for pid, econ in state['economies'].items():
         country = game['countries'].get(pid)
-        if not country:
-            continue
-
+        if not country: continue
         player_provinces = [name for name, owner in state['province_owners'].items() if owner == country]
-
         total_level = sum(state['province_levels'].get(p, 1) for p in player_provinces)
         econ['gold'] = econ.get('gold', 0) + total_level * 2
-
         for prov_name in player_provinces:
             level = state['province_levels'].get(prov_name, 1)
             resource = provinces_data.get(prov_name, {}).get('resource', '').strip()
@@ -197,41 +209,27 @@ def sanitize_game_state(game, time_left=None):
     }
 
 def next_player(game):
-    if isinstance(game, str):
-        game = games.get(game)
-        if not game:
-            return
-
-    if not game['players']: return
-    try:
-        idx = game['players'].index(game['current_player'])
-    except:
-        idx = -1
-
+    if isinstance(game, str): game = games.get(game)
+    if not game or not game['players']: return
+    try: idx = game['players'].index(game['current_player'])
+    except: idx = -1
     game['current_player'] = game['players'][(idx + 1) % len(game['players'])]
     game['turn'] += 1
     game['turn_started_at'] = time.time()
-
     if game['current_player'].startswith('bot_'):
         process_all_bots(game)
 
 def process_all_bots(game):
     max_iterations = len(game['players'])
     iterations = 0
-
     while game['current_player'].startswith('bot_') and iterations < max_iterations:
         bot_id = game['current_player']
         bot_country = game['countries'].get(bot_id)
         state = game['map_state']
-
         from ai_controller import AIController
         ai = AIController(
             country_name=bot_country,
-            country_data={
-                'gold': state['economies'].get(bot_id, {}).get('gold', 100),
-                'provinces': [n for n, o in state['province_owners'].items() if o == bot_country],
-                'color': [100, 100, 100]
-            },
+            country_data={'gold': state['economies'].get(bot_id, {}).get('gold', 100), 'provinces': [n for n, o in state['province_owners'].items() if o == bot_country], 'color': [100, 100, 100]},
             provinces_data=MAP_DATA.get(game['year'], {}).get('provinces', {}),
             player_country_name=game['countries'].get(game['host'], ''),
             all_armies=state['armies'].copy()
@@ -240,13 +238,9 @@ def process_all_bots(game):
         state['armies'] = dict(ai.all_armies)
         state['economies'][bot_id]['gold'] = ai.gold
         for prov_name in ai.provinces:
-            if prov_name:
-                state['province_owners'][prov_name] = bot_country
-
-        try:
-            idx = game['players'].index(game['current_player'])
-        except:
-            idx = -1
+            if prov_name: state['province_owners'][prov_name] = bot_country
+        try: idx = game['players'].index(game['current_player'])
+        except: idx = -1
         game['current_player'] = game['players'][(idx + 1) % len(game['players'])]
         game['turn_started_at'] = time.time()
         iterations += 1
@@ -298,8 +292,7 @@ def register():
             session.add(player)
             session.commit()
             players[pid] = {'id': pid, 'name': name, 'created_at': player.created_at, 'current_game': None}
-        finally:
-            session.close()
+        finally: session.close()
     return jsonify({"player_id": pid}), 201
 
 @app.route('/api/game/create', methods=['POST'])
@@ -352,18 +345,14 @@ def action(gid):
         result = handlers.get(action_type, lambda: {'success': False, 'error': 'Unknown action'})()
     return jsonify(result), 200
 
-
 @app.route('/api/game/<gid>/end_turn', methods=['POST'])
 def end_turn(gid):
-    if not check_auth():
-        return jsonify({"error": "Invalid secret"}), 403
+    if not check_auth(): return jsonify({"error": "Invalid secret"}), 403
     pid = (request.get_json(silent=True) or {}).get('player_id')
     with lock:
         game = games.get(gid)
-        if not game or game['state'] != 'playing':
-            return jsonify({"error": "Invalid game state"}), 400
-        if game['current_player'] != pid:
-            return jsonify({"error": "Not your turn"}), 403
+        if not game or game['state'] != 'playing': return jsonify({"error": "Invalid game state"}), 400
+        if game['current_player'] != pid: return jsonify({"error": "Not your turn"}), 403
         process_end_turn(game); next_player(game)
     return jsonify({"success": True, "new_state": sanitize_game_state(game)}), 200
 
@@ -432,8 +421,7 @@ def toggle_ready(gid):
         if not game: return jsonify({"error": "Game not found"}), 404
         if pid not in game['players']: return jsonify({"error": "Invalid player"}), 400
         current = game.get('ready_status', {}).get(pid, False)
-        if 'ready_status' not in game:
-            game['ready_status'] = {}
+        if 'ready_status' not in game: game['ready_status'] = {}
         game['ready_status'][pid] = not current
     return jsonify({"ready": game['ready_status'][pid]}), 200
 
@@ -453,4 +441,5 @@ Thread(target=turn_timer, daemon=True).start()
 load_players()
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=PORT, debug=False, threaded=True, ssl_context=('cert.pem', 'key.pem'))
+    app.run(host='0.0.0.0', port=PORT, debug=False, threaded=True)
+    
